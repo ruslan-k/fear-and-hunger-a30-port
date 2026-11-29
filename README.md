@@ -60,3 +60,44 @@ The A30's physical buttons are keyboard events on `/dev/input/event3`; they are 
 The prebuilt runner is built from quixjs 0.3.0 with `build/build_quixjs_a30.sh`. Run it in an amd64 Debian/Ubuntu container with network access. It downloads the public A30 buildroot toolchain (glibc 2.23), builds JavaScriptCore/ICU/libc++ against that sysroot, applies `patches/quixjs-a30.patch`, and cross-compiles the runner with clang. The stock armhf cross toolchains link against a newer glibc and the resulting binary will not start on the A30.
 
 QuixJS is GPL-3.0; JavaScriptCore, ICU, tomlc17, stb_vorbis, nestegg and PixiJS keep their own licenses (see upstream `runtime/thirdparty` and the release licenses).
+
+## Experimental A30 low-memory build
+
+The `a30-low-memory` changes target the existing 0.3.0 engine and preserve game
+assets, 640x480, controls, audio, saves and the JSC 96 MiB policy. The checked-in
+ARM executable is still the previous device-tested baseline, **not** a rebuilt
+low-memory executable. Build a candidate before evaluating the changes.
+
+- Fall back to a conservative estimate from MemFree and part of clean caches
+  on old kernels without MemAvailable; never add SwapCached to free RAM.
+- Reclaim redundant CPU copies of uploaded images under pressure, down to
+  32 KiB each (previously 128 KiB); keep 2D and non-reloadable Blob images.
+- Limit the background worker's completed queue to two results, reducing
+  transient decoded-asset accumulation while the main thread is busy.
+- Skip redundant SDL RGBA conversion when the decoded format and modifiers
+  already match. Preserve color-keyed and converted image paths.
+- Explicit 112 MiB low-memory threshold, with the existing 96 MiB JSC hint;
+  upstream full-GC backoff remains unchanged.
+
+Build in the same amd64 Debian/Ubuntu environment as above:
+
+```sh
+QUIXJS_OUT="$PWD/runtime/quixjs.lowmem.armhf" JOBS=8 bash build/build_quixjs_a30.sh
+```
+
+The build runs host-side parser fixture tests after applying both patches.
+Copy the candidate next to the old executable, along with the updated launcher
+and port.toml. Do not overwrite the original executable until testing passes.
+From an A30 shell (in the fearandhunger folder):
+
+```sh
+QUIXJS_BIN=./quixjs.lowmem.armhf QUIXJS_LOG=lowmem.log sh "../Fear and Hunger.sh"
+```
+
+For a baseline use `QUIXJS_BIN=./quixjs.armhf QUIXJS_LOG=baseline.log` with the
+same launcher. Test the same save, map route, battle and menu transitions for
+at least five minutes, with the same governor and swap setup. Compare VmRSS,
+VmHWM, VmSwap, pswpin/pswpout deltas, frame times and the `[memory]` lines.
+Check for missing textures, increased re-decodes, long GC pauses and save/load
+regressions. The 112 MiB threshold is a tuning starting point, not a hard
+memory limit. No measured savings or FPS claim is made before device testing.

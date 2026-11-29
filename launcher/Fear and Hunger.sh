@@ -26,6 +26,7 @@ export SDL_GAMECONTROLLERCONFIG="$(grep -v "^[[:space:]]*#" "$GAMEDIR/gamecontro
 # release event4 from joystickinput so SDL can open the pad
 killall -q -USR2 joystickinput 2>/dev/null
 
-./quixjs.armhf -c port.toml > "$GAMEDIR/log.txt" 2>&1
+# Optional A/B runner/config/log overrides; default remains the shipped build.
+"${QUIXJS_BIN:-./quixjs.armhf}" -c "${QUIXJS_CONFIG:-port.toml}" > "${QUIXJS_LOG:-$GAMEDIR/log.txt}" 2>&1
 rc=$?
 exit $rc

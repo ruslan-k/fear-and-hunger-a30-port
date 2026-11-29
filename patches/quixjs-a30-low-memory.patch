@@ -1,0 +1,429 @@
+diff --git a/runtime/platform/linux/platform.c b/runtime/platform/linux/platform.c
+--- a/runtime/platform/linux/platform.c
++++ b/runtime/platform/linux/platform.c
+@@ -43,16 +43,49 @@
+   malloc_trim(0);
+ }
+ 
+-long platform_mem_available_mb(void) {
+-  FILE *f = fopen("/proc/meminfo", "r");
+-  if (!f) return -1;
+-  char line[128];
+-  long kb = -1;
+-  while (fgets(line, sizeof line, f)) {
+-    if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) break;
+-  }
+-  fclose(f);
+-  return kb < 0 ? -1 : kb / 1024;
++// A30 kernels may omit MemAvailable. Prefer the real kernel estimate;
++// otherwise count free pages and only part of clean reclaimable cache.
++// SwapCached is not additional free RAM. Do not count tmpfs/shmem or dirty
++// pages as immediately reclaimable. This is intentionally a heuristic.
++static long a30_nonnegative(long n) { return n > 0 ? n : 0; }
++
++static long a30_meminfo_available_mb(FILE *f, int *fallback) {
++  char line[128];
++  long avail = -1, free_kb = -1, cached = 0, buffers = 0;
++  long shmem = 0, dirty = 0, writeback = 0, slab = 0;
++  *fallback = 0;
++  while (fgets(line, sizeof line, f)) {
++    if (sscanf(line, "MemAvailable: %ld kB", &avail) == 1) {
++      if (avail >= 0) return avail / 1024;
++    } else if (sscanf(line, "MemFree: %ld kB", &free_kb) == 1) {
++    } else if (sscanf(line, "Cached: %ld kB", &cached) == 1) {
++    } else if (sscanf(line, "Buffers: %ld kB", &buffers) == 1) {
++    } else if (sscanf(line, "Shmem: %ld kB", &shmem) == 1) {
++    } else if (sscanf(line, "Dirty: %ld kB", &dirty) == 1) {
++    } else if (sscanf(line, "Writeback: %ld kB", &writeback) == 1) {
++    } else if (sscanf(line, "SReclaimable: %ld kB", &slab) == 1) {
++    }
++  }
++  if (free_kb < 0) return -1;
++  *fallback = 1;
++  long clean = a30_nonnegative(cached - shmem - dirty - writeback);
++  long estimate = free_kb + clean / 2 + a30_nonnegative(buffers) / 2
++                  + a30_nonnegative(slab) / 2 - 16 * 1024;
++  return a30_nonnegative(estimate) / 1024;
++}
++
++long platform_mem_available_mb(void) {
++  FILE *f = fopen("/proc/meminfo", "r");
++  if (!f) return -1;
++  int fallback;
++  long mb = a30_meminfo_available_mb(f, &fallback);
++  fclose(f);
++  static int logged;
++  if (fallback && !logged) {
++    fprintf(stderr, "[memory] MemAvailable absent: using conservative A30 estimate (%ld MB)\n", mb);
++    logged = 1;
++  }
++  return mb;
+ }
+ 
+ int platform_malloc_stats(PlatformMallocStats *out) {
+diff --git a/runtime/binding/image.c b/runtime/binding/image.c
+--- a/runtime/binding/image.c
++++ b/runtime/binding/image.c
+@@ -57,79 +57,83 @@
+ // sistema le falta RAM, js_image_release_uploaded suelta los de la CPU de las
+ // de este tamano o mas; si vuelven a hacer falta, se decodifican otra vez (eso
+ // cuesta: por eso solo con poca RAM, no siempre)
+-#define IMAGE_DROP_MIN_BYTES (128 * 1024)
+-static ImageData *all_images;
+-
+-static JSClassID js_image_class_id;
+-
+-static void js_image_finalizer(JSRuntime *rt, JSValue val) {
+-  ImageData *img = JS_GetOpaque(val, js_image_class_id);
+-  if (!img) return;
+-  surface_free(&img->surface);
+-  free(img->src);
+-  free(img->enc);
+-  if (img->prev) img->prev->next = img->next;
+-  else all_images = img->next;
+-  if (img->next) img->next->prev = img->prev;
+-  js_free_rt(rt, img);
+-}
+-
+-static double now_ms(void) {
+-  struct timespec ts;
+-  clock_gettime(CLOCK_MONOTONIC, &ts);
+-  return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
+-}
+-
+-static int image_decode(JSContext *ctx, ImageData *img, const char *src);
+-
+-// Los pixeles otra vez, si se soltaron (desde el Blob guardado o desde src)
+-static int image_reload(JSContext *ctx, ImageData *img) {
+-  if (!img->dropped) return 0;
+-  double t = now_ms();
+-  int r = img->enc ? image_load_memory(img->enc, img->enc_len, &img->surface)
+-                   : (img->src ? image_decode(ctx, img, img->src) : -1);
+-  if (r != 0) {
+-    fprintf(stderr, "[Image] cannot decode again: %.120s\n", img->src ? img->src : "?");
+-    return -1;
+-  }
+-  img->dropped = 0;
+-  printf("[Image] decoded again (%.1f ms): %.120s\n", now_ms() - t, img->src ? img->src : "?");
+-  return 0;
+-}
+-
+-static JSClassDef js_image_class = {
+-  "HTMLImageElement",
+-  .finalizer = js_image_finalizer,
+-};
+-
+-const Surface *js_image_get_surface(JSContext *ctx, JSValueConst val) {
+-  ImageData *img = JS_GetOpaque(val, js_image_class_id);
+-  if (!img || !img->loaded) return NULL;
+-  img->used_2d = 1;
+-  if (image_reload(ctx, img) != 0) return NULL;
+-  return &img->surface;
+-}
+-
+-const Surface *js_image_get_surface_gpu(JSContext *ctx, JSValueConst val) {
+-  ImageData *img = JS_GetOpaque(val, js_image_class_id);
+-  if (!img || !img->loaded) return NULL;
+-  if (image_reload(ctx, img) != 0) return NULL;
+-  return &img->surface;
+-}
+-
+-void js_image_uploaded(JSContext *ctx, JSValueConst val) {
+-  (void)ctx;
+-  ImageData *img = JS_GetOpaque(val, js_image_class_id);
+-  if (img && img->loaded) img->uploaded = 1;
+-}
+-
+-size_t js_image_release_uploaded(int *count) {
+-  size_t bytes = 0;
+-  int n = 0;
+-  for (ImageData *img = all_images; img; img = img->next) {
+-    if (!img->loaded || !img->uploaded || img->used_2d || img->dropped || !img->surface.px) continue;
+-    size_t b = (size_t)img->surface.w * (size_t)img->surface.h * 4;
+-    if (b < IMAGE_DROP_MIN_BYTES) continue;
++#define IMAGE_DROP_MIN_BYTES (32 * 1024)  // A30: reclaim smaller uploaded images under pressure
++static ImageData *all_images;
++
++static JSClassID js_image_class_id;
++
++static void js_image_finalizer(JSRuntime *rt, JSValue val) {
++  ImageData *img = JS_GetOpaque(val, js_image_class_id);
++  if (!img) return;
++  surface_free(&img->surface);
++  free(img->src);
++  free(img->enc);
++  if (img->prev) img->prev->next = img->next;
++  else all_images = img->next;
++  if (img->next) img->next->prev = img->prev;
++  js_free_rt(rt, img);
++}
++
++static double now_ms(void) {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return ts.tv_sec * 1000.0 + ts.tv_nsec / 1e6;
++}
++
++static int image_decode(JSContext *ctx, ImageData *img, const char *src);
++
++// Los pixeles otra vez, si se soltaron (desde el Blob guardado o desde src)
++static int image_reload(JSContext *ctx, ImageData *img) {
++  if (!img->dropped) return 0;
++  double t = now_ms();
++  int r = img->enc ? image_load_memory(img->enc, img->enc_len, &img->surface)
++                   : (img->src ? image_decode(ctx, img, img->src) : -1);
++  if (r != 0) {
++    fprintf(stderr, "[Image] cannot decode again: %.120s\n", img->src ? img->src : "?");
++    return -1;
++  }
++  img->dropped = 0;
++  printf("[Image] decoded again (%.1f ms): %.120s\n", now_ms() - t, img->src ? img->src : "?");
++  return 0;
++}
++
++static JSClassDef js_image_class = {
++  "HTMLImageElement",
++  .finalizer = js_image_finalizer,
++};
++
++const Surface *js_image_get_surface(JSContext *ctx, JSValueConst val) {
++  ImageData *img = JS_GetOpaque(val, js_image_class_id);
++  if (!img || !img->loaded) return NULL;
++  img->used_2d = 1;
++  if (image_reload(ctx, img) != 0) return NULL;
++  return &img->surface;
++}
++
++const Surface *js_image_get_surface_gpu(JSContext *ctx, JSValueConst val) {
++  ImageData *img = JS_GetOpaque(val, js_image_class_id);
++  if (!img || !img->loaded) return NULL;
++  if (image_reload(ctx, img) != 0) return NULL;
++  return &img->surface;
++}
++
++void js_image_uploaded(JSContext *ctx, JSValueConst val) {
++  (void)ctx;
++  ImageData *img = JS_GetOpaque(val, js_image_class_id);
++  if (img && img->loaded) img->uploaded = 1;
++}
++
++size_t js_image_release_uploaded(int *count) {
++  size_t bytes = 0;
++  int n = 0;
++  for (ImageData *img = all_images; img; img = img->next) {
++    if (!img->loaded || !img->uploaded || img->used_2d || img->dropped || !img->surface.px) continue;
++    size_t b = (size_t)img->surface.w * (size_t)img->surface.h * 4;
++    if (b < IMAGE_DROP_MIN_BYTES) continue;
++    // A revoked Blob cannot be decoded again unless its encoded copy survived.
++    // Keep images with no reload source; never sacrifice pixels to save RAM.
++    if (!img->src || !*img->src ||
++        (strncmp(img->src, "blob:", 5) == 0 && !img->enc)) continue;
+     surface_free(&img->surface);
+     img->dropped = 1;
+     bytes += b;
+diff --git a/runtime/core/worker.c b/runtime/core/worker.c
+--- a/runtime/core/worker.c
++++ b/runtime/core/worker.c
+@@ -31,63 +31,71 @@
+ 
+ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t  cond = PTHREAD_COND_INITIALIZER;
+-static Job *todo_head, *todo_tail, *done_head, *done_tail;
+-static int  started = 0;
+-static int  pending = 0;   // solo el thread principal
+-
+-static void *run(void *unused) {
+-  (void)unused;
+-  for (;;) {
+-    pthread_mutex_lock(&lock);
+-    while (!todo_head) pthread_cond_wait(&cond, &lock);
+-    Job *j = todo_head;
+-    todo_head = j->next;
+-    if (!todo_head) todo_tail = NULL;
+-    pthread_mutex_unlock(&lock);
+-
+-    j->work(j->arg);
+-
+-    pthread_mutex_lock(&lock);
+-    j->next = NULL;
+-    if (done_tail) done_tail->next = j;
+-    else done_head = j;
+-    done_tail = j;
+-    pthread_mutex_unlock(&lock);
+-  }
+-  return NULL;
+-}
+-
+-int worker_submit(void (*work)(void *arg), void (*done)(JSContext *ctx, void *arg), void *arg) {
+-  Job *j = calloc(1, sizeof(Job));
+-  if (!j) return -1;
+-  j->work = work;
+-  j->done = done;
+-  j->arg = arg;
+-  pthread_mutex_lock(&lock);
+-  if (!started) {
+-    pthread_t th;
+-    if (pthread_create(&th, NULL, run, NULL) != 0) {
+-      pthread_mutex_unlock(&lock);
+-      free(j);
+-      return -1;
+-    }
+-    pthread_detach(th);
+-    started = 1;
+-  }
+-  if (todo_tail) todo_tail->next = j;
+-  else todo_head = j;
+-  todo_tail = j;
+-  pthread_cond_signal(&cond);
+-  pthread_mutex_unlock(&lock);
+-  pending++;
+-  return 0;
+-}
+-
+-void worker_poll(JSContext *ctx) {
+-  if (!pending) return;
+-  pthread_mutex_lock(&lock);
+-  Job *list = done_head;
+-  done_head = done_tail = NULL;
++// Bound decoded results waiting for the main thread. This does not cap
++// live game assets or pending compressed input; it limits load-time spikes.
++#define A30_DONE_LIMIT 2
++static int done_count = 0;
++static Job *todo_head, *todo_tail, *done_head, *done_tail;
++static int  started = 0;
++static int  pending = 0;   // solo el thread principal
++
++static void *run(void *unused) {
++  (void)unused;
++  for (;;) {
++    pthread_mutex_lock(&lock);
++    while (!todo_head || done_count >= A30_DONE_LIMIT)
++      pthread_cond_wait(&cond, &lock);
++    Job *j = todo_head;
++    todo_head = j->next;
++    if (!todo_head) todo_tail = NULL;
++    pthread_mutex_unlock(&lock);
++
++    j->work(j->arg);
++
++    pthread_mutex_lock(&lock);
++    j->next = NULL;
++    if (done_tail) done_tail->next = j;
++    else done_head = j;
++    done_tail = j;
++    ++done_count;
++    pthread_mutex_unlock(&lock);
++  }
++  return NULL;
++}
++
++int worker_submit(void (*work)(void *arg), void (*done)(JSContext *ctx, void *arg), void *arg) {
++  Job *j = calloc(1, sizeof(Job));
++  if (!j) return -1;
++  j->work = work;
++  j->done = done;
++  j->arg = arg;
++  pthread_mutex_lock(&lock);
++  if (!started) {
++    pthread_t th;
++    if (pthread_create(&th, NULL, run, NULL) != 0) {
++      pthread_mutex_unlock(&lock);
++      free(j);
++      return -1;
++    }
++    pthread_detach(th);
++    started = 1;
++  }
++  if (todo_tail) todo_tail->next = j;
++  else todo_head = j;
++  todo_tail = j;
++  pthread_cond_signal(&cond);
++  pthread_mutex_unlock(&lock);
++  pending++;
++  return 0;
++}
++
++void worker_poll(JSContext *ctx) {
++  if (!pending) return;
++  pthread_mutex_lock(&lock);
++  Job *list = done_head;
++  done_head = done_tail = NULL;
++  done_count = 0;
++  pthread_cond_signal(&cond);
+   pthread_mutex_unlock(&lock);
+   while (list) {
+     Job *j = list;
+diff --git a/runtime/gfx/image_loader.c b/runtime/gfx/image_loader.c
+--- a/runtime/gfx/image_loader.c
++++ b/runtime/gfx/image_loader.c
+@@ -27,30 +27,46 @@
+ #include <string.h>
+ #include "image_loader.h"
+ 
+-static int surface_from_sdl(SDL_Surface *img, Surface *out) {
+-  if (!img) return -1;
+-  SDL_Surface *rgba = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
+-  SDL_FreeSurface(img);
+-  if (!rgba) return -1;
+-
+-  if (surface_init(out, rgba->w, rgba->h) != 0) {
+-    SDL_FreeSurface(rgba);
+-    return -1;
+-  }
+-  SDL_LockSurface(rgba);
+-  for (int y = 0; y < rgba->h; y++) {
+-    memcpy(out->px + (size_t)y * rgba->w * 4, (uint8_t *)rgba->pixels + (size_t)y * rgba->pitch, (size_t)rgba->w * 4);
+-  }
+-  SDL_UnlockSurface(rgba);
+-  SDL_FreeSurface(rgba);
+-  return 0;
+-}
+-
+-// A pixeles sueltos (malloc), sin Surface ni estadisticas: vale desde otro thread
+-static int pixels_from_sdl(SDL_Surface *img, uint8_t **px, int *w, int *h) {
+-  if (!img) return -1;
+-  SDL_Surface *rgba = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
+-  SDL_FreeSurface(img);
++// SDL_image often already returns RGBA32. Avoid a second full-sized SDL
++// surface in that case. Keep SDL conversion for color-keyed/modified images.
++static SDL_Surface *take_rgba(SDL_Surface *img) {
++  if (!img) return NULL;
++  Uint32 key;
++  Uint8 r, g, b, a;
++  if (img->format->format == SDL_PIXELFORMAT_RGBA32 &&
++      SDL_GetColorKey(img, &key) != 0 &&
++      SDL_GetSurfaceColorMod(img, &r, &g, &b) == 0 &&
++      SDL_GetSurfaceAlphaMod(img, &a) == 0 &&
++      r == 255 && g == 255 && b == 255 && a == 255) {
++    return img;
++  }
++  SDL_Surface *rgba = SDL_ConvertSurfaceFormat(img, SDL_PIXELFORMAT_RGBA32, 0);
++  SDL_FreeSurface(img);
++  return rgba;
++}
++
++static int surface_from_sdl(SDL_Surface *img, Surface *out) {
++  if (!img) return -1;
++  SDL_Surface *rgba = take_rgba(img);
++  if (!rgba) return -1;
++
++  if (surface_init(out, rgba->w, rgba->h) != 0) {
++    SDL_FreeSurface(rgba);
++    return -1;
++  }
++  SDL_LockSurface(rgba);
++  for (int y = 0; y < rgba->h; y++) {
++    memcpy(out->px + (size_t)y * rgba->w * 4, (uint8_t *)rgba->pixels + (size_t)y * rgba->pitch, (size_t)rgba->w * 4);
++  }
++  SDL_UnlockSurface(rgba);
++  SDL_FreeSurface(rgba);
++  return 0;
++}
++
++// A pixeles sueltos (malloc), sin Surface ni estadisticas: vale desde otro thread
++static int pixels_from_sdl(SDL_Surface *img, uint8_t **px, int *w, int *h) {
++  if (!img) return -1;
++  SDL_Surface *rgba = take_rgba(img);
+   if (!rgba) return -1;
+   uint8_t *out = malloc((size_t)rgba->w * rgba->h * 4 + 1);
+   if (!out) {

@@ -6,6 +6,8 @@ set -euo pipefail
 BASE=$(cd "$(dirname "$0")/.." && pwd)
 SRC=${QUIXJS_SRC:-$BASE/build/quixjs-0.3.0}
 VERSION=0.3.0
+JOBS=${JOBS:-8}
+OUT=${QUIXJS_OUT:-$BASE/runtime/quixjs.armhf}
 TARGET=arm-linux-gnueabihf
 A30_SYSROOT=/opt/a30/a30/$TARGET/sysroot
 
@@ -21,15 +23,17 @@ cd "$SRC"
 
 # A30 patches: landscape->portrait presentation (QUIX_ROT) and the
 # glibc 2.23 roundeven fallback needed by JavaScriptCore.
-PATCH="$BASE/patches/quixjs-a30.patch"
-if git apply --check "$PATCH" 2>/dev/null; then
-  git apply "$PATCH"
-elif git apply --reverse --check "$PATCH" 2>/dev/null; then
-  echo "A30 rotation patch already applied"
-else
-  echo "A30 rotation patch does not apply to this quixjs checkout" >&2
-  exit 1
-fi
+for PATCH in "$BASE/patches/quixjs-a30.patch" "$BASE/patches/quixjs-a30-low-memory.patch"; do
+  if git apply --check "$PATCH" 2>/dev/null; then
+    git apply "$PATCH"
+  elif git apply --reverse --check "$PATCH" 2>/dev/null; then
+    echo "$(basename "$PATCH") already applied"
+  else
+    echo "$(basename "$PATCH") does not apply to this quixjs checkout" >&2
+    exit 1
+  fi
+done
+python3 "$BASE/tests/test_meminfo.py" "$SRC/runtime/platform/linux/platform.c"
 
 # The device buildroot toolchain (glibc 2.23); a stock armhf cross toolchain
 # links against a newer glibc and the binary will not load on the A30.
@@ -53,7 +57,7 @@ ln -sf "$(command -v arm-linux-gnueabihf-ar)" /usr/local/bin/arm-linux-gnu-ar
 ln -sf "$(command -v arm-linux-gnueabihf-ranlib)" /usr/local/bin/arm-linux-gnu-ranlib
 
 # Static JavaScriptCore + ICU + libc++, built against the A30 sysroot.
-JOBS=${JOBS:-8} tools/build-jsc.sh armhf libcxx icu jsc install
+JOBS="$JOBS" tools/build-jsc.sh armhf libcxx icu jsc install
 
 SYSROOT="$SRC/obj/deps/sysroot-armhf"
 JSC="$SRC/obj/deps/jsc-armhf"
@@ -77,5 +81,6 @@ make -j"$JOBS" \
 file quixjs
 readelf -V quixjs | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
 readelf -d quixjs | grep NEEDED
-cp quixjs "$BASE/runtime/quixjs.armhf"
-md5sum "$BASE/runtime/quixjs.armhf"
+mkdir -p "$(dirname "$OUT")"
+cp quixjs "$OUT"
+md5sum "$OUT"

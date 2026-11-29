@@ -26,6 +26,9 @@ fps     = 30
 # RAM (tirones de mas de 1 s y al final bloqueada). Con los hooks que quitan
 # la basura (events-cached, interpreter-fast...) 128 ya no da tirones.
 js_memory = 96
+# A30: trigger native image reclamation before swap pressure. The patched
+# runtime estimates available RAM even without MemAvailable in /proc/meminfo.
+low_memory_mb = 112
 
 # En el PC (el binario que no es el de PortMaster): 60 imagenes por segundo,
 # alli sobra potencia. [engine.handheld] haria lo mismo para las portatiles.
