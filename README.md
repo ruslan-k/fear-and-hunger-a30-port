@@ -101,3 +101,19 @@ VmHWM, VmSwap, pswpin/pswpout deltas, frame times and the `[memory]` lines.
 Check for missing textures, increased re-decodes, long GC pauses and save/load
 regressions. The 112 MiB threshold is a tuning starting point, not a hard
 memory limit. No measured savings or FPS claim is made before device testing.
+
+To collect memory statistics during each run, copy `tests/sample_memory.sh`
+to the device and run it in a second shell with the runner's actual PID:
+
+```sh
+sh sample_memory.sh PID 1 > lowmem.tsv
+```
+
+The sampler exits with the process, does not change swap or drop caches, and
+reports missing kernel fields as NA. Compare the peak VmHWM and VmSwap, plus
+last-minus-first pswpin/pswpout (system-wide page counts) with the baseline.
+For further A/B experiments only, try `JSC_forceRAMSize=83886080` (80 MiB) or
+`JSC_forceRAMSize=67108864` (64 MiB) before the launcher. Do not make either the
+default without checking GC pauses and FPS: the existing 96 MiB setting has
+better device evidence. The build defaults to writing `runtime/quixjs.lowmem.armhf`
+so it cannot accidentally overwrite the baseline.

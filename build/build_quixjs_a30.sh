@@ -7,7 +7,7 @@ BASE=$(cd "$(dirname "$0")/.." && pwd)
 SRC=${QUIXJS_SRC:-$BASE/build/quixjs-0.3.0}
 VERSION=0.3.0
 JOBS=${JOBS:-8}
-OUT=${QUIXJS_OUT:-$BASE/runtime/quixjs.armhf}
+OUT=${QUIXJS_OUT:-$BASE/runtime/quixjs.lowmem.armhf}
 TARGET=arm-linux-gnueabihf
 A30_SYSROOT=/opt/a30/a30/$TARGET/sysroot
 
