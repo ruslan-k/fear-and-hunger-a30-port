@@ -23,7 +23,8 @@ cd "$SRC"
 
 # A30 patches: landscape->portrait presentation (QUIX_ROT) and the
 # glibc 2.23 roundeven fallback needed by JavaScriptCore.
-for PATCH in "$BASE/patches/quixjs-a30.patch" "$BASE/patches/quixjs-a30-low-memory.patch"; do
+apply_patch() {
+  local PATCH="$1"
   if git apply --check "$PATCH" 2>/dev/null; then
     git apply "$PATCH"
   elif git apply --reverse --check "$PATCH" 2>/dev/null; then
@@ -32,7 +33,16 @@ for PATCH in "$BASE/patches/quixjs-a30.patch" "$BASE/patches/quixjs-a30-low-memo
     echo "$(basename "$PATCH") does not apply to this quixjs checkout" >&2
     exit 1
   fi
-done
+}
+apply_patch "$BASE/patches/quixjs-a30.patch"
+V2="$BASE/patches/quixjs-a30-assets.patch"
+if git apply --reverse --check "$V2" 2>/dev/null; then
+  echo "A30 asset patch already applied"
+else
+  apply_patch "$BASE/patches/quixjs-a30-low-memory.patch"
+  apply_patch "$V2"
+fi
+cp "$BASE"/hooks/*.js "$SRC/runtime/engines/rpgmaker-mv/"
 python3 "$BASE/tests/test_meminfo.py" "$SRC/runtime/platform/linux/platform.c"
 
 # The device buildroot toolchain (glibc 2.23); a stock armhf cross toolchain

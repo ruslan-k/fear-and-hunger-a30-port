@@ -1,0 +1,662 @@
+diff --git a/runtime/binding/image.c b/runtime/binding/image.c
+--- a/runtime/binding/image.c
++++ b/runtime/binding/image.c
+@@ -118,223 +118,267 @@
+ }
+ 
+ void js_image_uploaded(JSContext *ctx, JSValueConst val) {
+-  (void)ctx;
+-  ImageData *img = JS_GetOpaque(val, js_image_class_id);
+-  if (img && img->loaded) img->uploaded = 1;
+-}
+-
+-size_t js_image_release_uploaded(int *count) {
+-  size_t bytes = 0;
+-  int n = 0;
+-  for (ImageData *img = all_images; img; img = img->next) {
+-    if (!img->loaded || !img->uploaded || img->used_2d || img->dropped || !img->surface.px) continue;
+-    size_t b = (size_t)img->surface.w * (size_t)img->surface.h * 4;
+-    if (b < IMAGE_DROP_MIN_BYTES) continue;
+-    // A revoked Blob cannot be decoded again unless its encoded copy survived.
+-    // Keep images with no reload source; never sacrifice pixels to save RAM.
+-    if (!img->src || !*img->src ||
+-        (strncmp(img->src, "blob:", 5) == 0 && !img->enc)) continue;
+-    surface_free(&img->surface);
+-    img->dropped = 1;
+-    bytes += b;
+-    n++;
+-  }
+-  if (count) *count = n;
+-  return bytes;
+-}
+-
+-// ---------- decodificar en segundo plano ----------
+-//
+-// Las imagenes de archivo o de Blob (las del juego) se decodifican en un thread
+-// aparte: un PNG grande son decenas de ms en una portatil, y en el thread
+-// principal eran una caida (aparece un enemigo, cambia el mapa). El thread solo
+-// toca bytes y pixeles; image_poll, en el thread principal, pone la imagen como
+-// cargada y lanza load. Las data: URIs (pequenas; PIXI las dibuja sin esperar
+-// a load) siguen siendo inmediatas.
+-
+-typedef struct {
+-  JSValue   obj;      // la imagen (no se toca fuera del thread principal)
+-  unsigned  gen;
+-  uint8_t  *data;     // los bytes (copia) o
+-  size_t    len;
+-  char     *path;     // el archivo (con su transformacion, si tiene: descifrar)
+-  int       blob;     // data son los bytes de un Blob
+-  uint8_t  *px;       // el resultado
+-  int       w, h, ok;
+-  double    ms;
+-} ImageJob;
+-
+-
+-// en el thread de trabajo
+-static void image_work(void *arg) {
+-  ImageJob *j = arg;
+-  double t = now_ms();
+-  if (j->path && url_has_transform(j->path)) {
+-    j->data = url_read_file_transformed(j->path, &j->len);
+-    free(j->path);
+-    j->path = NULL;
+-  }
+-  j->ok = (j->data || j->path) && image_decode_pixels(j->data, j->len, j->path, &j->px, &j->w, &j->h) == 0;
+-  j->ms = now_ms() - t;
+-  TRACE_END(t, 5.0, "image decode %dx%d (worker)", j->w, j->h);
+-  // los bytes de un Blob se guardan (por si hay que decodificar otra vez);
+-  // los de un archivo cifrado, no: se vuelve a leer el archivo
+-  if (!j->blob) {
+-    free(j->data);
+-    j->data = NULL;
+-  }
+-}
+-
+-// en el thread principal
+-static void image_done(JSContext *ctx, void *arg) {
+-  ImageJob *j = arg;
+-  ImageData *img = JS_GetOpaque(j->obj, js_image_class_id);
+-  if (img && img->gen == j->gen) {
+-    JSValue ev;
+-    if (j->ok) {
+-      surface_adopt(&img->surface, j->px, j->w, j->h);
+-      j->px = NULL;
+-      img->nat_w = j->w;
+-      img->nat_h = j->h;
+-      if (j->blob) {
+-        img->enc = j->data;
+-        img->enc_len = j->len;
+-        j->data = NULL;
+-      }
+-      JS_ReportExtraMemory(ctx, (size_t)j->w * (size_t)j->h * 4);
+-      img->loaded = 1;
+-      img->fired = 1;
+-      memstats_decode(j->ms);
+-      ev = events_new(ctx, "load");
+-    } else {
+-      fprintf(stderr, "[Image] failed to load: %.120s\n", img->src ? img->src : "?");
+-      ev = events_new(ctx, "error");
+-    }
+-    events_dispatch(ctx, j->obj, ev);
+-    JS_FreeValue(ctx, ev);
+-  }
+-  free(j->px);
+-  free(j->path);
+-  free(j->data);
+-  JS_FreeValue(ctx, j->obj);
+-  free(j);
+-}
+-
+-// La imagen de src en segundo plano. 0 si se pidio (llegara load o error),
+-// 1 si no es de archivo ni de Blob (se hace al momento), -1 si no existe
+-static int image_decode_async(JSContext *ctx, JSValueConst obj, ImageData *img, const char *src) {
+-  AppContext *app = JS_GetContextOpaque(ctx);
+-  ImageJob *j = calloc(1, sizeof(ImageJob));
+-  if (!j) return -1;
+-  if (strncmp(src, "blob:", 5) == 0) {
+-    size_t len = 0;
+-    const uint8_t *data = blob_lookup(src, &len);
+-    if (!data || !(j->data = malloc(len ? len : 1))) {
+-      free(j);
+-      return -1;
+-    }
+-    memcpy(j->data, data, len);   // el Blob se puede revocar antes de terminar
+-    j->len = len;
+-    j->blob = 1;
+-  } else {
+-    char path[1024];
+-    int kind = url_resolve(app->cfg->game.game_dir, src, path, sizeof(path));
+-    if (kind != URL_FILE) {
+-      free(j);
+-      return kind == URL_DATA ? 1 : -1;
+-    }
+-    j->path = strdup(path);
+-  }
+-  j->obj = JS_DupValue(ctx, obj);
+-  j->gen = img->gen;
+-  if (worker_submit(image_work, image_done, j) != 0) {
+-    JS_FreeValue(ctx, j->obj);
+-    free(j->data);
+-    free(j->path);
+-    free(j);
+-    return 1;   // sin thread: al momento
+-  }
+-  return 0;
+-}
+-
+-static int image_decode(JSContext *ctx, ImageData *img, const char *src) {
+-  AppContext *app = JS_GetContextOpaque(ctx);
+-  char path[1024];
+-
+-  if (strncmp(src, "blob:", 5) == 0) {
+-    size_t len = 0;
+-    const uint8_t *data = blob_lookup(src, &len);
+-    return data ? image_load_memory(data, len, &img->surface) : -1;
+-  }
+-
+-  switch (url_resolve(app->cfg->game.game_dir, src, path, sizeof(path))) {
+-    case URL_DATA: {
+-      size_t len = 0;
+-      uint8_t *data = url_decode_data(src, &len);
+-      if (!data) return -1;
+-      int r = image_load_memory(data, len, &img->surface);
+-      free(data);
+-      return r;
+-    }
+-    case URL_FILE:
+-      if (url_has_transform(path)) {   // un archivo cifrado
+-        size_t len = 0;
+-        uint8_t *data = url_read_file_transformed(path, &len);
+-        if (!data) return -1;
+-        int r = image_load_memory(data, len, &img->surface);
+-        free(data);
+-        return r;
+-      }
+-      return image_load_file(path, &img->surface);
+-    default:
+-      return -1;
+-  }
+-}
+-
+-static JSValue js_image_fire_load(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
+-                                  int magic, JSValue *data) {
+-  ImageData *img = JS_GetOpaque(data[0], js_image_class_id);
+-  if (img && img->loaded) {
+-    img->fired = 1;
+-    JSValue ev = events_new(ctx, "load");
+-    events_dispatch(ctx, data[0], ev);
+-    JS_FreeValue(ctx, ev);
+-  }
+-  return JS_UNDEFINED;
+-}
+-
+-static JSValue js_image_get_src(JSContext *ctx, JSValueConst this_val) {
+-  ImageData *img = JS_GetOpaque2(ctx, this_val, js_image_class_id);
+-  if (!img) return JS_EXCEPTION;
+-  return JS_NewString(ctx, img->src ? img->src : "");
+-}
+-
+-static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
+-  ImageData *img = JS_GetOpaque2(ctx, this_val, js_image_class_id);
+-  if (!img) return JS_EXCEPTION;
+-
+-  const char *src = JS_ToCString(ctx, val);
+-  if (!src) return JS_EXCEPTION;
+-
+-  free(img->src);
+-  img->src = strdup(src);
+-  surface_free(&img->surface);
+-  img->loaded = 0;
+-  img->dropped = 0;
+-  img->used_2d = 0;
+-  img->uploaded = 0;
+-  img->nat_w = img->nat_h = 0;
+-  free(img->enc);
+-  img->enc = NULL;
+-  img->enc_len = 0;
+-
+-  if (!*src) {
+-    JS_FreeCString(ctx, src);
+-    return JS_UNDEFINED;
+-  }
+-
+-  img->fired = 0;
+-  img->gen++;
++  ImageData *img = JS_GetOpaque(val, js_image_class_id);
++  if (!img || !img->loaded) return;
++  img->uploaded = 1;
++  AppContext *app = JS_GetContextOpaque(ctx);
++  // QuixJS 0.7-inspired: release reloadable CPU pixels after GPU upload.
++  if (app->cfg->engine.eager_image_release && !img->used_2d &&
++      img->surface.px && img->src && *img->src &&
++      (strncmp(img->src, "blob:", 5) != 0 || img->enc) &&
++      (size_t)img->surface.w * (size_t)img->surface.h * 4 >= IMAGE_DROP_MIN_BYTES) {
++    surface_free(&img->surface);
++    img->dropped = 1;
++  }
++}
++
++size_t js_image_release_uploaded(int *count) {
++  size_t bytes = 0;
++  int n = 0;
++  for (ImageData *img = all_images; img; img = img->next) {
++    if (!img->loaded || !img->uploaded || img->used_2d || img->dropped || !img->surface.px) continue;
++    size_t b = (size_t)img->surface.w * (size_t)img->surface.h * 4;
++    if (b < IMAGE_DROP_MIN_BYTES) continue;
++    // A revoked Blob cannot be decoded again unless its encoded copy survived.
++    // Keep images with no reload source; never sacrifice pixels to save RAM.
++    if (!img->src || !*img->src ||
++        (strncmp(img->src, "blob:", 5) == 0 && !img->enc)) continue;
++    surface_free(&img->surface);
++    img->dropped = 1;
++    bytes += b;
++    n++;
++  }
++  if (count) *count = n;
++  return bytes;
++}
++
++// ---------- decodificar en segundo plano ----------
++//
++// Las imagenes de archivo o de Blob (las del juego) se decodifican en un thread
++// aparte: un PNG grande son decenas de ms en una portatil, y en el thread
++// principal eran una caida (aparece un enemigo, cambia el mapa). El thread solo
++// toca bytes y pixeles; image_poll, en el thread principal, pone la imagen como
++// cargada y lanza load. Las data: URIs (pequenas; PIXI las dibuja sin esperar
++// a load) siguen siendo inmediatas.
++
++typedef struct {
++  JSValue   obj;      // la imagen (no se toca fuera del thread principal)
++  unsigned  gen;
++  uint8_t  *data;     // los bytes (copia) o
++  size_t    len;
++  char     *path;     // el archivo (con su transformacion, si tiene: descifrar)
++  int       blob;     // data son los bytes de un Blob
++  int       lazy;
++  uint8_t  *px;       // el resultado
++  int       w, h, ok;
++  double    ms;
++} ImageJob;
++
++
++// Experimental header-only PNG loading (QuixJS 0.7 idea).
++// Encrypted files and Blobs retain the normal decoding path.
++static int a30_png_size(const char *path, int *w, int *h) {
++  unsigned char b[24];
++  FILE *f = fopen(path, "rb");
++  if (!f) return 0;
++  size_t got = fread(b, 1, sizeof b, f);
++  fclose(f);
++  if (got != sizeof b || memcmp(b, "\x89PNG\r\n\x1a\n", 8) ||
++      memcmp(b + 8, "\0\0\0\rIHDR", 8)) return 0;
++  unsigned long x = ((unsigned long)b[16] << 24) | ((unsigned long)b[17] << 16) |
++                    ((unsigned long)b[18] << 8) | b[19];
++  unsigned long y = ((unsigned long)b[20] << 24) | ((unsigned long)b[21] << 16) |
++                    ((unsigned long)b[22] << 8) | b[23];
++  if (!x || !y || x > 8192 || y > 8192 || x * y > 16777216UL) return 0;
++  *w = (int)x; *h = (int)y;
++  return 1;
++}
++
++// en el thread de trabajo
++static void image_work(void *arg) {
++  ImageJob *j = arg;
++  double t = now_ms();
++  if (j->lazy && j->path && !url_has_transform(j->path) &&
++      a30_png_size(j->path, &j->w, &j->h)) {
++    j->ok = 1;
++    j->ms = now_ms() - t;
++    return;
++  }
++  if (j->path && url_has_transform(j->path)) {
++    j->data = url_read_file_transformed(j->path, &j->len);
++    free(j->path);
++    j->path = NULL;
++  }
++  j->ok = (j->data || j->path) && image_decode_pixels(j->data, j->len, j->path, &j->px, &j->w, &j->h) == 0;
++  j->ms = now_ms() - t;
++  TRACE_END(t, 5.0, "image decode %dx%d (worker)", j->w, j->h);
++  // los bytes de un Blob se guardan (por si hay que decodificar otra vez);
++  // los de un archivo cifrado, no: se vuelve a leer el archivo
++  if (!j->blob) {
++    free(j->data);
++    j->data = NULL;
++  }
++}
++
++// en el thread principal
++static void image_done(JSContext *ctx, void *arg) {
++  ImageJob *j = arg;
++  ImageData *img = JS_GetOpaque(j->obj, js_image_class_id);
++  if (img && img->gen == j->gen) {
++    JSValue ev;
++    if (j->ok && !j->px && j->lazy) {
++      img->nat_w = j->w;
++      img->nat_h = j->h;
++      img->dropped = 1;
++      img->loaded = 1;
++      img->fired = 1;
++      ev = events_new(ctx, "load");
++    } else if (j->ok) {
++      surface_adopt(&img->surface, j->px, j->w, j->h);
++      j->px = NULL;
++      img->nat_w = j->w;
++      img->nat_h = j->h;
++      if (j->blob) {
++        img->enc = j->data;
++        img->enc_len = j->len;
++        j->data = NULL;
++      }
++      JS_ReportExtraMemory(ctx, (size_t)j->w * (size_t)j->h * 4);
++      img->loaded = 1;
++      img->fired = 1;
++      memstats_decode(j->ms);
++      ev = events_new(ctx, "load");
++    } else {
++      fprintf(stderr, "[Image] failed to load: %.120s\n", img->src ? img->src : "?");
++      ev = events_new(ctx, "error");
++    }
++    events_dispatch(ctx, j->obj, ev);
++    JS_FreeValue(ctx, ev);
++  }
++  free(j->px);
++  free(j->path);
++  free(j->data);
++  JS_FreeValue(ctx, j->obj);
++  free(j);
++}
++
++// La imagen de src en segundo plano. 0 si se pidio (llegara load o error),
++// 1 si no es de archivo ni de Blob (se hace al momento), -1 si no existe
++static int image_decode_async(JSContext *ctx, JSValueConst obj, ImageData *img, const char *src) {
++  AppContext *app = JS_GetContextOpaque(ctx);
++  ImageJob *j = calloc(1, sizeof(ImageJob));
++  if (!j) return -1;
++  if (strncmp(src, "blob:", 5) == 0) {
++    size_t len = 0;
++    const uint8_t *data = blob_lookup(src, &len);
++    if (!data || !(j->data = malloc(len ? len : 1))) {
++      free(j);
++      return -1;
++    }
++    memcpy(j->data, data, len);   // el Blob se puede revocar antes de terminar
++    j->len = len;
++    j->blob = 1;
++  } else {
++    char path[1024];
++    int kind = url_resolve(app->cfg->game.game_dir, src, path, sizeof(path));
++    if (kind != URL_FILE) {
++      free(j);
++      return kind == URL_DATA ? 1 : -1;
++    }
++    j->path = strdup(path);
++    if (!j->path) { free(j); return -1; }
++    j->lazy = app->cfg->engine.lazy_images;
++  }
++  j->obj = JS_DupValue(ctx, obj);
++  j->gen = img->gen;
++  if (worker_submit(image_work, image_done, j) != 0) {
++    JS_FreeValue(ctx, j->obj);
++    free(j->data);
++    free(j->path);
++    free(j);
++    return 1;   // sin thread: al momento
++  }
++  return 0;
++}
++
++static int image_decode(JSContext *ctx, ImageData *img, const char *src) {
++  AppContext *app = JS_GetContextOpaque(ctx);
++  char path[1024];
++
++  if (strncmp(src, "blob:", 5) == 0) {
++    size_t len = 0;
++    const uint8_t *data = blob_lookup(src, &len);
++    return data ? image_load_memory(data, len, &img->surface) : -1;
++  }
++
++  switch (url_resolve(app->cfg->game.game_dir, src, path, sizeof(path))) {
++    case URL_DATA: {
++      size_t len = 0;
++      uint8_t *data = url_decode_data(src, &len);
++      if (!data) return -1;
++      int r = image_load_memory(data, len, &img->surface);
++      free(data);
++      return r;
++    }
++    case URL_FILE:
++      if (url_has_transform(path)) {   // un archivo cifrado
++        size_t len = 0;
++        uint8_t *data = url_read_file_transformed(path, &len);
++        if (!data) return -1;
++        int r = image_load_memory(data, len, &img->surface);
++        free(data);
++        return r;
++      }
++      return image_load_file(path, &img->surface);
++    default:
++      return -1;
++  }
++}
++
++static JSValue js_image_fire_load(JSContext *ctx, JSValueConst this_val, int argc, JSValueConst *argv,
++                                  int magic, JSValue *data) {
++  ImageData *img = JS_GetOpaque(data[0], js_image_class_id);
++  if (img && img->loaded) {
++    img->fired = 1;
++    JSValue ev = events_new(ctx, "load");
++    events_dispatch(ctx, data[0], ev);
++    JS_FreeValue(ctx, ev);
++  }
++  return JS_UNDEFINED;
++}
++
++static JSValue js_image_get_src(JSContext *ctx, JSValueConst this_val) {
++  ImageData *img = JS_GetOpaque2(ctx, this_val, js_image_class_id);
++  if (!img) return JS_EXCEPTION;
++  return JS_NewString(ctx, img->src ? img->src : "");
++}
++
++static JSValue js_image_set_src(JSContext *ctx, JSValueConst this_val, JSValueConst val) {
++  ImageData *img = JS_GetOpaque2(ctx, this_val, js_image_class_id);
++  if (!img) return JS_EXCEPTION;
++
++  const char *src = JS_ToCString(ctx, val);
++  if (!src) return JS_EXCEPTION;
++
++  free(img->src);
++  img->src = strdup(src);
++  surface_free(&img->surface);
++  img->loaded = 0;
++  img->dropped = 0;
++  img->used_2d = 0;
++  img->uploaded = 0;
++  img->nat_w = img->nat_h = 0;
++  free(img->enc);
++  img->enc = NULL;
++  img->enc_len = 0;
++
++  // Invalidate in-flight work even when clearing src.
++  img->fired = 0;
++  img->gen++;
++  if (!*src) {
++    JS_FreeCString(ctx, src);
++    return JS_UNDEFINED;
++  }
+   int async = image_decode_async(ctx, this_val, img, src);
+   if (async == 0) {
+     JS_FreeCString(ctx, src);
+diff --git a/runtime/core/config_loader.h b/runtime/core/config_loader.h
+--- a/runtime/core/config_loader.h
++++ b/runtime/core/config_loader.h
+@@ -39,6 +39,8 @@
+   bool vsync;         // esperar al refresco de la pantalla al presentar (por defecto true)
+   bool present_ahead; // una imagen de adelanto: la muestra otro thread (por defecto true)
+   int  js_memory;     // MB de RAM que JavaScriptCore cree tener (0: la del aparato)
++  bool eager_image_release;
++  bool lazy_images;
+   int  low_memory_mb; // por debajo de esta RAM libre del sistema, GC completo (0: no)
+ } EngineConfig;
+ 
+diff --git a/runtime/core/config_loader.c b/runtime/core/config_loader.c
+--- a/runtime/core/config_loader.c
++++ b/runtime/core/config_loader.c
+@@ -42,78 +42,86 @@
+   if (v.type == TOML_BOOLEAN) e->present_ahead = v.u.boolean;
+   v = toml_get(t, "webgl");
+   if (v.type == TOML_BOOLEAN) e->webgl = v.u.boolean;
+-  v = toml_get(t, "low_memory_mb");
+-  if (v.type == TOML_INT64 && v.u.int64 >= 0 && v.u.int64 <= 4096) e->low_memory_mb = (int)v.u.int64;
+-  v = toml_get(t, "js_memory");
+-  if (v.type == TOML_INT64 && v.u.int64 >= 32 && v.u.int64 <= 4096) e->js_memory = (int)v.u.int64;
+-}
+-
+-int config_load(Config *out, const char *filename) {
+-
+-  FILE *f = fopen(filename, "r");
+-  if (!f) return 1;
+-
+-  toml_result_t result = toml_parse_file(f);
+-  fclose(f);
+-
+-  if (!result.ok) {
+-    fprintf(stderr, "TOML parse error: %s\n", result.errmsg);
+-    return 2;
+-  }
+-
+-  toml_datum_t engine  = toml_get(result.toptab, "engine");
+-  toml_datum_t game    = toml_get(result.toptab, "game");
+-  toml_datum_t scripts = toml_get(result.toptab, "scripts");
+-  toml_datum_t fonts   = toml_get(result.toptab, "fonts");
+-  toml_datum_t launcher = toml_get(result.toptab, "launcher");
+-  toml_datum_t saves    = toml_get(result.toptab, "saves");
+-  toml_datum_t controls = toml_get(result.toptab, "controls");
+-  if (controls.type == TOML_TABLE) {
+-    toml_datum_t pad = toml_get(controls, "gamepad");
+-    if (pad.type == TOML_BOOLEAN) out->controls.gamepad = pad.u.boolean;
+-  }
+-
+-  strncpy(out->engine.name,      "vanilla", sizeof(out->engine.name));
+-  strncpy(out->engine.version,   "x.y.z",   sizeof(out->engine.version));
+-  strncpy(out->engine.canvas_id, "canvas",  sizeof(out->engine.canvas_id));
+-  out->engine.webgl = true;
+-  out->engine.fps = 60;
+-  out->engine.low_memory_mb = 96;
+-  out->engine.vsync = true;
+-  out->engine.present_ahead = true;
+-
+-  if (engine.type == TOML_TABLE) {
+-    toml_datum_t name = toml_get(engine, "name");
+-    if (name.type == TOML_STRING) {
+-      strncpy(out->engine.name, name.u.s, sizeof(out->engine.name));
+-    }
+-
+-    toml_datum_t version = toml_get(engine, "version");
+-    if (version.type == TOML_STRING) {
+-      strncpy(out->engine.version, version.u.s, sizeof(out->engine.version));
+-    }
+-
+-    toml_datum_t pixi = toml_get(engine, "pixi");
+-    if (pixi.type == TOML_STRING) {
+-      snprintf(out->engine.pixi, sizeof(out->engine.pixi), "%s", pixi.u.s);
+-    }
+-
+-    toml_datum_t webgl = toml_get(engine, "webgl");
+-    if (webgl.type == TOML_BOOLEAN) {
+-      out->engine.webgl = webgl.u.boolean;
+-    }
+-
+-    // fps = 30 en una portatil justa: RPG Maker sigue con 60 actualizaciones
+-    // por segundo (hace dos por imagen) y solo dibuja la mitad
+-    toml_datum_t fps = toml_get(engine, "fps");
+-    if (fps.type == TOML_INT64 && fps.u.int64 >= 10 && fps.u.int64 <= 60) {
+-      out->engine.fps = (int)fps.u.int64;
+-    }
+-
+-    toml_datum_t vsync = toml_get(engine, "vsync");
+-    if (vsync.type == TOML_BOOLEAN) out->engine.vsync = vsync.u.boolean;
+-    toml_datum_t ahead = toml_get(engine, "present_ahead");
+-    if (ahead.type == TOML_BOOLEAN) out->engine.present_ahead = ahead.u.boolean;
++  v = toml_get(t, "eager_image_release");
++  if (v.type == TOML_BOOLEAN) e->eager_image_release = v.u.boolean;
++  v = toml_get(t, "lazy_images");
++  if (v.type == TOML_BOOLEAN) e->lazy_images = v.u.boolean;
++  v = toml_get(t, "low_memory_mb");
++  if (v.type == TOML_INT64 && v.u.int64 >= 0 && v.u.int64 <= 4096) e->low_memory_mb = (int)v.u.int64;
++  v = toml_get(t, "js_memory");
++  if (v.type == TOML_INT64 && v.u.int64 >= 32 && v.u.int64 <= 4096) e->js_memory = (int)v.u.int64;
++}
++
++int config_load(Config *out, const char *filename) {
++
++  FILE *f = fopen(filename, "r");
++  if (!f) return 1;
++
++  toml_result_t result = toml_parse_file(f);
++  fclose(f);
++
++  if (!result.ok) {
++    fprintf(stderr, "TOML parse error: %s\n", result.errmsg);
++    return 2;
++  }
++
++  toml_datum_t engine  = toml_get(result.toptab, "engine");
++  toml_datum_t game    = toml_get(result.toptab, "game");
++  toml_datum_t scripts = toml_get(result.toptab, "scripts");
++  toml_datum_t fonts   = toml_get(result.toptab, "fonts");
++  toml_datum_t launcher = toml_get(result.toptab, "launcher");
++  toml_datum_t saves    = toml_get(result.toptab, "saves");
++  toml_datum_t controls = toml_get(result.toptab, "controls");
++  if (controls.type == TOML_TABLE) {
++    toml_datum_t pad = toml_get(controls, "gamepad");
++    if (pad.type == TOML_BOOLEAN) out->controls.gamepad = pad.u.boolean;
++  }
++
++  strncpy(out->engine.name,      "vanilla", sizeof(out->engine.name));
++  strncpy(out->engine.version,   "x.y.z",   sizeof(out->engine.version));
++  strncpy(out->engine.canvas_id, "canvas",  sizeof(out->engine.canvas_id));
++  out->engine.webgl = true;
++  out->engine.fps = 60;
++  out->engine.low_memory_mb = 96;
++  out->engine.vsync = true;
++  out->engine.present_ahead = true;
++
++  if (engine.type == TOML_TABLE) {
++    toml_datum_t name = toml_get(engine, "name");
++    if (name.type == TOML_STRING) {
++      strncpy(out->engine.name, name.u.s, sizeof(out->engine.name));
++    }
++
++    toml_datum_t version = toml_get(engine, "version");
++    if (version.type == TOML_STRING) {
++      strncpy(out->engine.version, version.u.s, sizeof(out->engine.version));
++    }
++
++    toml_datum_t pixi = toml_get(engine, "pixi");
++    if (pixi.type == TOML_STRING) {
++      snprintf(out->engine.pixi, sizeof(out->engine.pixi), "%s", pixi.u.s);
++    }
++
++    toml_datum_t webgl = toml_get(engine, "webgl");
++    if (webgl.type == TOML_BOOLEAN) {
++      out->engine.webgl = webgl.u.boolean;
++    }
++
++    // fps = 30 en una portatil justa: RPG Maker sigue con 60 actualizaciones
++    // por segundo (hace dos por imagen) y solo dibuja la mitad
++    toml_datum_t fps = toml_get(engine, "fps");
++    if (fps.type == TOML_INT64 && fps.u.int64 >= 10 && fps.u.int64 <= 60) {
++      out->engine.fps = (int)fps.u.int64;
++    }
++
++    toml_datum_t vsync = toml_get(engine, "vsync");
++    if (vsync.type == TOML_BOOLEAN) out->engine.vsync = vsync.u.boolean;
++    toml_datum_t ahead = toml_get(engine, "present_ahead");
++    if (ahead.type == TOML_BOOLEAN) out->engine.present_ahead = ahead.u.boolean;
++    toml_datum_t eager = toml_get(engine, "eager_image_release");
++    if (eager.type == TOML_BOOLEAN) out->engine.eager_image_release = eager.u.boolean;
++    toml_datum_t lazy = toml_get(engine, "lazy_images");
++    if (lazy.type == TOML_BOOLEAN) out->engine.lazy_images = lazy.u.boolean;
+     toml_datum_t lm = toml_get(engine, "low_memory_mb");
+     if (lm.type == TOML_INT64 && lm.u.int64 >= 0 && lm.u.int64 <= 4096) out->engine.low_memory_mb = (int)lm.u.int64;
+     toml_datum_t jsm = toml_get(engine, "js_memory");

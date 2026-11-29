@@ -117,3 +117,11 @@ For further A/B experiments only, try `JSC_forceRAMSize=83886080` (80 MiB) or
 default without checking GC pauses and FPS: the existing 96 MiB setting has
 better device evidence. The build defaults to writing `runtime/quixjs.lowmem.armhf`
 so it cannot accidentally overwrite the baseline.
+
+### Phase 2: asset memory
+
+Backports inspired by [QuixJS 0.7.0](https://github.com/lowlevel-1989/quixjs/tree/18edfd3fc737c8551da02466bf42866c7ccaf819) and [PMJS](https://github.com/bbbreaddd/pmjs/tree/43846e84e16e4d2cc0781d30a90beb8b21045249). The ImageCache hook is independently implemented.
+
+Default candidate: `eager_image_release = true` releases reloadable CPU copies after GPU upload, retaining Canvas2D sources and non-reloadable Blobs. ImageCache is capped at 4 million pixels (~15.3 MiB RGBA equivalent, not all texture RAM), rechecked after loading and trimmed after 60 seconds idle; pending/reserved entries and scene-owned Bitmaps are not explicitly destroyed. Clearing an image source also invalidates pending decoding jobs.
+
+Opt-in `lazy_images = true` reads ordinary PNG headers before first-use decoding, excluding encrypted files and Blobs. This partial backport decodes synchronously at first use, can cause stalls and delays detecting corrupt PNGs, so is off by default. Disable eager release and comment out the ImageCache hook separately for A/B testing. Original assets remain unchanged. Host test: `node tests/test_asset_hooks.cjs`. ARM rebuild and device validation remain necessary; the checked-in baseline binary is untouched.

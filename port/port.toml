@@ -29,6 +29,9 @@ js_memory = 96
 # A30: trigger native image reclamation before swap pressure. The patched
 # runtime estimates available RAM even without MemAvailable in /proc/meminfo.
 low_memory_mb = 112
+# A/B independently. Lazy PNG decoding is experimental, off by default.
+eager_image_release = true
+lazy_images = false
 
 # En el PC (el binario que no es el de PortMaster): 60 imagenes por segundo,
 # alli sobra potencia. [engine.handheld] haria lo mismo para las portatiles.
@@ -108,6 +111,7 @@ engine = "rpgmaker-mv"
 # de luces en la GPU, y solo con los eventos que tienen luz
 "Spriteset_Map.prototype.createLightmask" = "gpu-canvas"
 "Spriteset_Map.prototype.update" = "rpgmaker-mv/terrax-lights-only"
+"ImageCache.prototype.add" = "rpgmaker-mv/a30-image-cache"
 
 # ---------- los logros ----------
 # Sacados de los datos del juego (data/System.json, los mapas y Troops.json):
