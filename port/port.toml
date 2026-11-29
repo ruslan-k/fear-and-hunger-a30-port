@@ -113,9 +113,9 @@ engine = "rpgmaker-mv"
 "Spriteset_Map.prototype.update" = "rpgmaker-mv/terrax-lights-only"
 "ImageCache.prototype.add" = "rpgmaker-mv/a30-image-cache"
 # Experimental 0.7 backports: uncomment ONE at a time for A/B tests.
-# "Game_Character.prototype.findDirectionTo" = "rpgmaker-mv/a30-find-path-index"
-# "Game_CommonEvent.prototype.update" = "rpgmaker-mv/a30-pure-common-events"
-# "Game_Event.prototype.updateParallel" = "rpgmaker-mv/a30-pure-common-events"
+"Game_Character.prototype.findDirectionTo" = "rpgmaker-mv/a30-find-path-index"
+"Game_CommonEvent.prototype.update" = "rpgmaker-mv/a30-pure-common-events"
+"Game_Event.prototype.updateParallel" = "rpgmaker-mv/a30-pure-common-events"
 # "SceneManager.snapForBackground" = "rpgmaker-mv/a30-transfer-no-snap"
 # Half-resolution Terrax mask: REPLACE the existing createLightmask entry, do not duplicate it.
 # "Spriteset_Map.prototype.createLightmask" = "rpgmaker-mv/a30-terrax-mask-half"
