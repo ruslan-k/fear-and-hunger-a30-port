@@ -125,6 +125,8 @@ Backports inspired by [QuixJS 0.7.0](https://github.com/lowlevel-1989/quixjs/tre
 
 Default candidate: `eager_image_release = true` releases reloadable CPU copies after GPU upload, retaining Canvas2D sources and non-reloadable Blobs. ImageCache is capped at 4 million pixels (~15.3 MiB RGBA equivalent, not all texture RAM), rechecked after loading and trimmed after 60 seconds idle; pending/reserved entries and scene-owned Bitmaps are not explicitly destroyed. Clearing an image source also invalidates pending decoding jobs.
 
+The experimental `mods/a30-tile-atlases/` script drops one unused 2048×2048 RGBA tile atlas (16 MiB of texture allocations) for stock Fear & Hunger 1.4.1. All 60 stock tilesets fit in three atlases; keep the stock four-atlas setup for custom packs with more than twelve sheets per tileset. To roll back, remove `a30-tile-atlases` from `[game] mods` and `js/a30-tile-atlases.js` from `[scripts] includes` and restart. Run `node tests/test_tile_atlases.cjs /path/to/www` with the original game files. This lowers the graphics memory budget; it does not disable system swap. Compare `VmSwap` and swap I/O over the same route from a fresh launch.
+
 Opt-in `lazy_images = true` reads ordinary PNG headers before first-use decoding, excluding encrypted files and Blobs. This partial backport decodes synchronously at first use, can cause stalls and delays detecting corrupt PNGs, so is off by default. Disable eager release and comment out the ImageCache hook separately for A/B testing. Original assets remain unchanged. Host test: `node tests/test_asset_hooks.cjs`. ARM rebuild and device validation remain necessary; the checked-in baseline binary is untouched.
 
 ### Phase 3: optional RPG Maker MV backports

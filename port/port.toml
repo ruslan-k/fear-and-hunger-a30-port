@@ -46,7 +46,7 @@ game_dir  = "gamedata/www"      # la carpeta www/ del juego, copiada en gamedata
 cache_dir = "cache/gamedata"
 width     = 640   # package.json
 height    = 480
-mods      = ["a30-render-480p"]  # mods activos (mods/<nombre>/ junto al port.toml, con las
+mods      = ["a30-render-480p", "a30-tile-atlases"]  # mods activos (mods/<nombre>/ junto al port.toml, con las
                                 # mismas rutas que dentro de game_dir); si dos traen el
                                 # mismo archivo, gana el ultimo de la lista
 developer = "Miro Haverinen"
@@ -89,7 +89,8 @@ includes = [
   "js/rpg_sprites.js",
   "js/rpg_windows.js",
   "js/plugins.js",
-  "js/a30-render-480p.js"
+  "js/a30-render-480p.js",
+  "js/a30-tile-atlases.js"  # experimental: stock F&H 1.4.1 only
 ]
 entry    = "js/main.js"
 
