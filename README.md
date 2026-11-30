@@ -24,7 +24,7 @@ The A30's Mali-400 MP GPU is used for presentation and WebGL (no software raster
 | 816x624 (upstream RPG Maker MV size) | 15.1 / 17.8 / 18.7 / 22.8 | 369 / 453 / 732 / 284 per minute |
 | 640x480 (native A30 panel) | 27.0 / 29.5 | 12 / 12 per minute |
 
-The 640x480 setting is the one shipped in this repo. It matches the panel's physical resolution, removes the small black side bars, and cuts GPU work by about 40%. To go back to the stock size, restore `[game] width = 816` and `height = 624` in `port.toml`.
+`[game] width/height = 640/480` sets the startup window, not the MV render resolution. Install `mods/` next to `port.toml`: the `a30-render-480p` startup script uses PIXI's backing scale to render into 627×480 on the 640×480 panel, keeping MV's 816×624 logical viewport. For stock rendering, remove both `a30-render-480p` from `[game] mods` and `js/a30-render-480p.js` from `[scripts] includes`, then restart. If `quixjs-settings.toml` has a saved mod list it overrides `[game] mods`.
 
 `[engine] js_memory` is set to 96 MB. It is a JavaScriptCore GC-policy hint (`JSC_forceRAMSize`), not a hard RSS cap. In a controlled 184-second A/B on the overclock profile, 96 MB reduced peak swap from 151 MB to 67 MB, swap-out from ~203 MiB to ~80 MiB and D-state samples from 29 to 18 out of 90, without a reproducible FPS regression. The old value is kept as `port.toml.bak-js128` on the device.
 
@@ -33,7 +33,8 @@ The 640x480 setting is the one shipped in this repo. It matches the panel's phys
 - `runtime/quixjs.armhf` — prebuilt armhf runner (glibc 2.23, armv7, static JavaScriptCore). MD5: `2051213716ec3d764cd92bd684d29380`. This is the exact binary used on the device.
 - `launcher/Fear and Hunger.sh` — launcher, installed into `A30PORTS/`.
 - `launcher/gamecontrollerdb.txt` — SDL controller mapping for the A30 pad.
-- `port/port.toml` — quixjs game configuration (copied from upstream quixjs, with the A30 install path in `inst` and the internal resolution set to the panel's native 640x480).
+- `port/port.toml` — quixjs game configuration with the A30 install path and 640×480 window.
+- `mods/a30-render-480p/` — startup script for the 627×480 render buffer.
 - `patches/quixjs-a30.patch` — two source changes: full-screen rotated presentation with `QUIX_ROT`, direct reading of the A30's physical buttons from `/dev/input/event3`, and a glibc 2.23 fallback for JavaScriptCore.
 - `build/build_quixjs_a30.sh` — reproducible armhf cross-build script.
 - `fonts/DejaVuSans-Bold.ttf` — font for the launcher menu.
@@ -43,7 +44,7 @@ The 640x480 setting is the one shipped in this repo. It matches the panel's phys
 
 1. Copy `launcher/Fear and Hunger.sh` to `/mnt/SDCARD/Roms/A30PORTS/` and make it executable (`chmod +x`).
 2. Create `/mnt/SDCARD/Roms/A30PORTS/fearandhunger/`.
-3. Copy `runtime/quixjs.armhf`, `port/port.toml`, `launcher/gamecontrollerdb.txt` and `fonts/DejaVuSans-Bold.ttf` into that directory. Make the runner executable (`chmod +x quixjs.armhf`).
+3. Copy `runtime/quixjs.armhf`, `port/port.toml`, `mods/`, `launcher/gamecontrollerdb.txt` and `fonts/DejaVuSans-Bold.ttf` into that directory. Make the runner executable (`chmod +x quixjs.armhf`).
 4. Put the game files in `/mnt/SDCARD/Roms/A30PORTS/fearandhunger/gamedata/www/` — the `www/` folder from Fear & Hunger 1.4.1 for Windows (DRM-free from itch.io). `Game.exe` and `.dll` files are not needed.
 5. Start the port from the SpruceOS ports menu.
 
